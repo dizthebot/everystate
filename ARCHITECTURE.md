@@ -123,7 +123,8 @@ and giving each check a fresh instance in a worker thread.
 | `src/stepmemo.rs` | Action properties, invariants and state constraints in a search on ids: which variables a predicate reads (`Reads`), the conjuncts of an invariant, and the memo of the value combinations a predicate was found to hold for (`StepMemo`). See "The flat path". |
 | `src/stdlib.rs` | The standard modules (Naturals, Sequences, FiniteSets, Bags, TLC, TLCExt, ...) and the hot community operators, in Rust. |
 | `src/community.rs` | The remaining CommunityModules operators (Json, CSV, IOUtils, CBOR, SVG, GraphViz, graphs, ...), and some that TLC evaluates from their TLA+ definitions (`or_definition`), in Rust, with TLC's FP64 fingerprint of a value for `DotDiGraph` (`Fp64`; the polynomial is that of `-fp`, `FP_INDEX`). Host access goes through `ev.host`. |
-| `src/checker.rs` | `Checker`: fingerprint set, initial states, the sequential search loop (on rows of ids in the flat case: `IdStore`, `successors_ids`), invariants, constraints, symmetry, traces, the recorded state graph (`Steps`). |
+| `src/checker.rs` | `Checker`: fingerprint set, initial states, the sequential search loop (on rows of ids in the flat case: `IdStore`, `successors_ids`), invariants, constraints, traces, the recorded state graph (`Steps`). |
+| `src/symmetry.rs` | SYMMETRY: the fingerprint that symmetric states share (`orbit_sum`), and TLC's least image of a state (`least_image`). See "Symmetry". |
 | `src/states.rs` | What the search keeps per numbered state: how it came to it (`Origins`), and the states it holds as values (`States`). See "Which states are kept". |
 | `src/continuation.rs` | `-continue`: reports a violation in the middle of the search, with its behaviour found again. See "Going on after a violation". |
 | `src/codec.rs` | States and values as bytes (`ser_var`, `ser_state`, `De`): how states cross threads and how the state store keeps them. A string is written as a code, its number among the strings written so far in the process (`put_str`): its id is a place among all the tokens TLC interns and would take two or three bytes. |
@@ -377,7 +378,7 @@ comparison. Because a composite's word is a sum too, the word of a value changed
 old word with those terms replaced: a step-cache hit computes a successor's fingerprint from its
 parent's and the stored changes before the successor is built (`delta_fingerprint`, `delta_word`), and
 `EVERYSTATE_VERIFY_DELTAS=1` checks every such fingerprint against the one of the built successor. With
-SYMMETRY or VIEW the input is the canonical state or the view's value (`fingerprint_input`) and the
+a VIEW the input is the view's value (`fingerprint_input`), with SYMMETRY see below, and the
 incremental forms are not used.
 
 The fingerprint is 64 bits and states are identified by it alone (`FpSet`), as in TLC; the collision
@@ -386,6 +387,29 @@ same in every worker thread. `FpSet` is an open-addressing table of fingerprints
 of 64 segments chosen by the top bits. It doubles when half full, or 3/4 full from 2^24 slots on
 (`full`), a segment at a time, giving back each old segment's memory as it goes (`release`, Linux),
 so the old and the new table are not in memory together.
+
+### Symmetry
+
+TLC applies every permutation of the group (`model.rs` closes the given set under composition, as TLC
+does) to a state, and fingerprints the least image. The search keeps the first state it meets with a
+fingerprint, not that image, so any fingerprint that exactly the symmetric states share gives the same
+counts and traces. `Symmetry::orbit_sum` takes the image whose *words* are least, variable by variable,
+the small variables first. A word is a sum, so that of an image is computed without building or sorting
+the image (`image_word`), and is remembered in a table of a fixed size. The key there is a number that
+only equal values have (`Numbers`): the tag of an interned value, else that of a value met lately (about
+4 MB of them are kept, not counting the values nested in them, which can be far more) which is the same
+node or equal to it by `val_eq`.
+
+The images are built and compared (`least_image`) only where that shows:
+
+- with a VIEW, which is evaluated in the least image, and for the node names of `-dump dot`;
+- when a "permutation" is not one-to-one, or changes the type of a model value;
+- in a state where a comparison might fail (`a :> 1 @@ b :> "x"`), for the error alone. `survey` notes
+  the kind of the first value met at each *place* of a variable (its elements, the field `f` of those
+  with certain field names, ...). Only parts at one place are compared with each other, so nothing can
+  fail in a state whose parts all have the kind of their place. The kinds are learnt afresh, between two
+  states, when there are many places or many states that do not fit. A place is named by a hash; two
+  with one name are one place, which only adds comparisons.
 
 ## What TLC decides before the search
 
@@ -1583,7 +1607,9 @@ decoded one state at a time. Only with `Onfly` is a level merged at its end, one
   regular (`hashcons::Table::regular`): a regular set is searched by identity, which is right only
   while no comparison between two regular records can fail (`test/regress`, `member-record-...`).
 - **The value representation**: `codec.rs` serialises every variant (`T_*` tags); `stepcache::vsize` sizes
-  them; `checker::permute` maps model values through them.
+  them; `symmetry::permute` maps model values through them.
+- **Which values `compare` refuses, and which parts of two values it compares**, and the kinds and places
+  of `Symmetry::survey` (`test/regress`, `symmetry-...`).
 - **The order of a set's elements**: `SetV::walk` must give what `SetV::elems` gives, in the same
   order, whether or not it builds the set (CHOOSE and the order of successors depend on it), and
   `SetV::walked_at` the element at a position in that order. A caller of `walk` that keeps a value
@@ -1682,8 +1708,8 @@ Where a rule was learned from a bug, the bug is named.
 
 4. **A cache compares full keys; a hash only finds the entry.** A step-cache hit compares the unit, the
    bound ids, the template version and the id found at every location; ids of one table are equal
-   exactly when the values are (see "Value ids"). The symmetry memo (`permute_memo`)
-   confirms with `val_eq`. The exception is the fingerprint set itself, which is 64-bit hashes only, as
+   exactly when the values are (see "Value ids"). The symmetry memos (`Symmetry::image`, `Numbers`)
+   confirm with `val_eq`. The exception is the fingerprint set itself, which is 64-bit hashes only, as
    in TLC, with the collision probability printed. TLC's own `Unicode*Fingerprint` tests show what a
    weak hash does there: TLC fingerprints strings by their low bytes and drops reachable states;
    everystate deliberately does not copy that (CONFORMANCE.md).
