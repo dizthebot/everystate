@@ -12,6 +12,7 @@ pub struct Origin {
     /// the state it is a successor of, and by which action; None for an initial state
     pub from: Option<(usize, usize)>,
     /// its fingerprint, if the state may be released: `Checker::rebuild_trace` knows it again by that
+    /// (also with `-continue` and workers: `Checker::steps_again`)
     pub fp: Option<u64>,
 }
 
@@ -71,6 +72,12 @@ impl Origins {
     }
     pub fn iter(&self) -> impl Iterator<Item = Origin> + '_ {
         self.blocks.iter().flat_map(Block::iter)
+    }
+    /// The states found from state `p`, each with its number.
+    pub fn found_from(&self, p: usize) -> impl Iterator<Item = (usize, Origin)> + '_ {
+        let blocks = &self.blocks[self.blocks.partition_point(|b| b.parent <= p) - 1..];
+        let parent = |(_, o): &(usize, Origin)| o.from.map(|(parent, _)| parent);
+        (blocks[0].first..).zip(blocks.iter().flat_map(Block::iter)).skip_while(move |o| parent(o) < Some(p)).take_while(move |o| parent(o) == Some(p))
     }
     pub fn get(&self, i: usize) -> Origin {
         let block = &self.blocks[self.blocks.partition_point(|b| b.first <= i) - 1];

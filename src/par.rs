@@ -24,7 +24,7 @@
 //! exactly there: it re-expands the state and reports what it finds, with its own code. After an
 //! order-dependent operator it finishes the level, so that every such effect happens in the sequential
 //! order, and the next level goes to (fresh) workers again; the third time the search stays sequential
-//! and says so.
+//! and says so. (With `-continue` a violation stops no worker: see `stops`.)
 //!
 //! The candidates for initial states are dealt with in the same way (`Par::init`).
 //!
@@ -38,7 +38,7 @@ use crate::codec::*;
 use crate::eval::{set_stack_limit, StateData, StateRef};
 use crate::host::Host;
 use crate::intern::*;
-use crate::model::{build_model, Model};
+use crate::model::{build_model, Model, Pred};
 use crate::value::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -426,6 +426,8 @@ struct ChunkOut {
     /// a block of the enumeration of the initial states (`enumerate_init`): where the encoding of each
     /// state found ends in `bytes`
     cands: Vec<u32>,
+    /// `-continue`: the numbers of the states with a step that violates something (`stops`)
+    marked: Vec<usize>,
 }
 impl ChunkOut {
     /// How many states of each of `chunks` (by position, the first at state `pos` of the level) come
@@ -673,6 +675,8 @@ struct Flags {
     real: bool,
     /// ... and the action of every successor (`-coverage`)
     cover: bool,
+    /// `-continue`
+    continuation: bool,
 }
 
 /// The host of a worker's evaluator: nothing may be read from or written to the outside by a worker.
@@ -760,7 +764,7 @@ fn worker_main(me: usize, factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flag
             return;
         }
     };
-    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false });
+    let ck = Checker::new(&model, crate::checker::CheckOptions { check_deadlock: flags.check_deadlock, record_graph: false, lncheck: crate::checker::LnCheck::Final, par: None, store: None, coverage: false, continuation: flags.continuation });
     let mut scratch = Scratch::default();
     if flags.bits {
         // this thread's copy of what the main thread has (`liveness::model_check`): the same
@@ -829,7 +833,7 @@ fn worker_main(me: usize, factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flag
                     continue;
                 }
                 let end = (start + job.chunk).min(job.span.end);
-                let mut out = ChunkOut { start, done: 0, by: me as u32, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![], live: vec![], aux: vec![], slive: vec![], acts: vec![], acts_end: vec![], cands: vec![] };
+                let mut out = ChunkOut { start, done: 0, by: me as u32, event: None, src: Vec::with_capacity(end - start), ent: vec![], bytes: vec![], by_group: if idmode { vec![vec![]; CLAIM_GROUPS] } else { vec![] }, nums: vec![], live: vec![], aux: vec![], slive: vec![], acts: vec![], acts_end: vec![], cands: vec![], marked: vec![] };
                 for i in start..end {
                     if i > job.stop.load(Ordering::Relaxed) {
                         break;
@@ -870,6 +874,9 @@ fn worker_main(me: usize, factory: Arc<dyn Fn() -> R<Model> + Send + Sync>, flag
                     // an order-dependent operator decides, whatever else happened to the evaluation
                     if let Some(what) = take_impure() {
                         event = Some(Event::Fallback(format!("the specification uses {}", what)));
+                    }
+                    if ck.cont.met.take() {
+                        out.marked.push(job.frontier.base + i);
                     }
                     if let Some(e) = event {
                         out.ent.truncate(mark.0);
@@ -959,7 +966,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 match in_model(ck, &u) {
                     Some(true) => t = Some(u),
                     Some(false) => {
-                        if !m.invariants.is_empty() && ck.broken_invariant(&u, None).is_some() {
+                        if !m.invariants.is_empty() && state_stops(ck, &u, None) {
                             return Some(Event::Check);
                         }
                         candidate = false;
@@ -981,7 +988,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 }
                 out.ent.push(Ent { fp, act: acts[i], kind: CAND, len: (out.bytes.len() - mark) as u32 });
                 if let Some(t) = t.as_ref().filter(|_| !m.invariants.is_empty()) {
-                    if ck.broken_invariant(t, None).is_some() {
+                    if state_stops(ck, t, None) {
                         return Some(Event::Check);
                     }
                 }
@@ -991,7 +998,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 // (an action property looks at every step, also one to a known state)
                 let t = reused(&mut scratch.step, nv);
                 t.refill_from(row);
-                if m.implied_actions.iter().any(|p| !matches!(ck.eval_pred(p, s, Some(&t)), Ok(true))) {
+                if m.implied_actions.iter().find_map(|p| step_stops(ck, p, s, &t)) == Some(true) {
                     return Some(Event::Check);
                 }
             }
@@ -1072,7 +1079,7 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
                 }
             }
         }
-        if unseen && ck.broken_invariant(t, None).is_some() {
+        if unseen && state_stops(ck, t, None) {
             return Some(Event::Check);
         }
         level.set(lvl as i64);
@@ -1080,11 +1087,11 @@ fn expand(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, local: &
             // (with the ids of what the memos of the properties read: `step_holds_ids`)
             let bad = if memo && ck.memo_ids(t, &mut scratch.memo_row) {
                 let mut buf = t.clone();
-                ck.step_holds_ids(s, &|| {}, Some(t), &mut buf, (&scratch.memo_cur, &scratch.memo_row, &Default::default()), |p, t| (!matches!(ck.eval_pred(p, s, Some(t)), Ok(true))).then_some(()))
+                ck.step_holds_ids(s, &|| {}, Some(t), &mut buf, (&scratch.memo_cur, &scratch.memo_row, &Default::default()), |p, t| step_stops(ck, p, s, t))
             } else {
-                m.implied_actions.iter().find(|p| !matches!(ck.eval_pred(p, s, Some(t)), Ok(true))).map(|_| ())
+                m.implied_actions.iter().find_map(|p| step_stops(ck, p, s, t))
             };
-            if bad.is_some() {
+            if bad == Some(true) {
                 return Some(Event::Check);
             }
         }
@@ -1174,9 +1181,9 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
             let Some(row) = row_of(ck, &rows, i, nv, cur, &mut scratch.recipe_row) else { return Some(Event::Check) };
             let buf = scratch.step.get_or_insert_with(|| StateData::blank(nv));
             level.set(lvl as i64);
-            let bad = ck.step_holds_ids(s, &fill, None, buf, (cur, row, &rows), |p, t| (!matches!(ck.eval_pred(p, s, Some(t)), Ok(true))).then_some(()));
+            let bad = ck.step_holds_ids(s, &fill, None, buf, (cur, row, &rows), |p, t| step_stops(ck, p, s, t));
             level.set(lvl as i64 + 1);
-            if bad.is_some() {
+            if bad == Some(true) {
                 return Some(Event::Check);
             }
         }
@@ -1196,7 +1203,8 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
             Some(_) => true,
             None => local.put(fp, 0).is_none(),
         };
-        if !first {
+        // (`-continue` reports a violation outside the constraints at every occurrence)
+        if !first && (!flags.continuation || m.constraints.is_empty()) {
             continue;
         }
         // (a state outside the constraints has its invariants evaluated where it is first met in a
@@ -1226,10 +1234,13 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
             if !inside {
                 if !m.invariants.is_empty() && (!ck.invariants_known(Some(cur), row, &[]) || cfg!(debug_assertions)) {
                     let t = t.unwrap_or_else(|| StateData::new(row.iter().map(|&x| rows.value(x)).collect()));
-                    if ck.broken_invariant(&t, Some(row)).is_some() {
+                    if state_stops(ck, &t, Some(row)) {
                         return Some(Event::Check);
                     }
                 }
+                continue;
+            }
+            if !first {
                 continue;
             }
             built = t;
@@ -1287,7 +1298,7 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         }
         if !known || cfg!(debug_assertions) && !m.invariants.is_empty() {
             let t = built.unwrap_or_else(|| StateData::new(row.iter().map(|&x| rows.value(x)).collect()));
-            if ck.broken_invariant(&t, Some(ids)).is_some() {
+            if state_stops(ck, &t, Some(ids)) {
                 return Some(Event::Check);
             }
         }
@@ -1301,6 +1312,32 @@ fn expand_ids(ck: &Checker, s: &StateRef, sb: &[u8], lvl: u32, fps: &FpSet, loca
         out.cover(rows.meta.found.iter().map(|f| f.act));
     }
     None
+}
+
+/// Whether a worker stops at an invariant or an action property that gave `res`, which is not TRUE. With
+/// `-continue` it does not at a violation: it marks the state it is expanding (`Checker::report_marked`).
+#[cold]
+fn stops(ck: &Checker, res: R<bool>) -> bool {
+    if res.is_err() || !ck.opts.continuation {
+        return true;
+    }
+    if ck.model.alias.as_ref().is_some_and(|p| !crate::compile::same_again_in(p.e, &p.ctx)) {
+        // (it may read the counts, which only the sequential search has for this step)
+        return worker_impure("an ALIAS that may depend on the order of exploration");
+    }
+    ck.cont.met.set(true);
+    false
+}
+/// `stops` for the invariants in the successor `t` (`ids`: as for `Checker::broken_invariant`).
+fn state_stops(ck: &Checker, t: &StateRef, ids: Option<&[crate::hashcons::Id]>) -> bool {
+    ck.broken_invariant(t, ids).is_some_and(|(_, res)| stops(ck, res))
+}
+/// `stops` for the action property `p` on the step from `s` to `t`; None when it holds.
+fn step_stops(ck: &Checker, p: &Pred, s: &StateRef, t: &StateRef) -> Option<bool> {
+    match ck.eval_pred(p, s, Some(t)) {
+        Ok(true) => None,
+        res => Some(stops(ck, res)),
+    }
 }
 
 /// The row of successor `i`: its own, or built from its recipe in `buf`; None when the recipe's changes
@@ -1380,7 +1417,7 @@ const INIT_BLOCK: usize = 1024;
 fn enumerate_init(ck: &Checker, job: &Job, tx: &Sender<FromWorker>) -> bool {
     let w = job.next.fetch_add(1, Ordering::Relaxed) as u64;
     let (parts, block, nvars) = (job.parts as u64, job.chunk as u64, ck.model.vars.len());
-    let blank = |b: usize| ChunkOut { start: b, done: 0, by: 0, event: None, src: vec![], ent: vec![], bytes: vec![], by_group: vec![], nums: vec![], live: vec![], aux: vec![], slive: vec![], acts: vec![], acts_end: vec![], cands: vec![] };
+    let blank = |b: usize| ChunkOut { start: b, done: 0, by: 0, event: None, src: vec![], ent: vec![], bytes: vec![], by_group: vec![], nums: vec![], live: vec![], aux: vec![], slive: vec![], acts: vec![], acts_end: vec![], cands: vec![], marked: vec![] };
     let out: RefCell<Option<ChunkOut>> = RefCell::new(None);
     let gone = Cell::new(false);
     let take = |i: u64| -> R<bool> {
@@ -1933,7 +1970,7 @@ impl RowMemo {
 
 /// Called once before the search loop.
 fn flags_of(ck: &Checker) -> Flags {
-    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real(), bits: ck.bits.is_some(), real: ck.bits.as_ref().is_some_and(|b| b.real), cover: ck.cover.is_some() }
+    Flags { check_deadlock: ck.opts.check_deadlock, record: ck.opts.record_graph, keep_states: ck.steps.keeps_real(), bits: ck.bits.is_some(), real: ck.bits.as_ref().is_some_and(|b| b.real), cover: ck.cover.is_some(), continuation: ck.opts.continuation }
 }
 pub fn prepare(ck: &mut Checker) {
     if let Some(cfg) = ck.opts.par.clone() {
@@ -2109,7 +2146,7 @@ impl Par {
     /// point. True when it ends the search: its result is in `ck.live_hit`, and the rest of the level
     /// is dropped.
     #[allow(clippy::too_many_arguments)]
-    fn merge_checked(&mut self, ck: &mut Checker, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, found: &mut Batch) -> bool {
+    fn merge_checked(&mut self, ck: &mut Checker, events: &mut dyn Events, c: &ChunkOut, upto: usize, a: usize, lvl: u32, record: bool, found: &mut Batch) -> bool {
         // the fingerprint set is out of the checker while a state is merged (as in `merge_chunk_seq`),
         // and back in it while a check runs
         let mut fps = std::mem::replace(&mut ck.fps, FpSet::with_capacity(2));
@@ -2129,7 +2166,8 @@ impl Par {
                 ck.depth = ck.depth.max(lvl + 1);
             }
             ck.sync_stats();
-            let hit = crate::liveness::expanded(ck, sid);
+            // (`-continue`: the violations so far come before what that check prints)
+            let hit = ck.report_marked(events).or_else(|| crate::liveness::expanded(ck, sid));
             std::mem::swap(&mut ck.fps, &mut fps);
             if let Some(r) = hit {
                 ck.fps = fps;
@@ -2356,11 +2394,12 @@ impl Par {
             match event {
                 Some(Event::Fallback(why)) => self.strike(ck, events, &why),
                 _ => {
-                    self.off = true;
+                    // (`-continue`: the workers have the levels after the initial states again)
+                    self.off = !ck.opts.continuation;
                     self.engine = None;
                     self.next = None;
                     self.hand_over(ck);
-                    self.stats.2 = Some("violation or error".into());
+                    self.stats.2 = self.off.then(|| "violation or error".into());
                 }
             }
         }
@@ -2384,6 +2423,7 @@ impl Par {
         let (chunks, stop) = eng.run(false, frontier, lvl, chunk, Some(firsts), Some(self.dict.clone()));
         let t2 = ck.ev.host.borrow().now_ms();
         self.times.1 += t2 - t1;
+        ck.cont.marked.extend(chunks.iter().flat_map(|c| &c.marked));
         // the level ends at the first state a worker stopped at
         let p = stop.min(n);
         let (states, event) = ChunkOut::upto(chunks.iter(), 0, p);
@@ -2542,6 +2582,7 @@ impl Par {
         while done < eng.txs.len() {
             match eng.rx.recv().expect("a worker thread stopped unexpectedly") {
                 FromWorker::Chunk(c) => {
+                    ck.cont.marked.extend(&c.marked);
                     pending.insert(c.start, c);
                 }
                 FromWorker::Done => done += 1,
@@ -2581,7 +2622,7 @@ impl Par {
             }
             if !checked {
                 merge_chunk_seq(ck, &self.de, c, upto, a, lvl, record, &mut found);
-            } else if self.merge_checked(ck, c, upto, a, lvl, record, &mut found) {
+            } else if self.merge_checked(ck, events, c, upto, a, lvl, record, &mut found) {
                 return true;
             }
         }

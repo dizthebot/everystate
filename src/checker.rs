@@ -22,6 +22,7 @@ pub struct Outdegree {
     pub p95: u32,
     pub max: u32,
 }
+#[derive(Default)]
 pub struct CheckResult {
     pub status: &'static str,
     pub name: Option<String>,
@@ -38,6 +39,8 @@ pub struct CheckResult {
     /// when its last state was expanded (a safety-shaped temporal property; liveness.rs, `Onfly`). TLC
     /// reports it without a stuttering line and exits with status 12.
     pub finite: bool,
+    /// a violation that the search goes on after (`-continue`; `Events::violation`)
+    pub continued: bool,
     /// deadlock: the temporal counterexample that the deadlocked state completes as well; TLC prints both
     pub also: Option<Box<CheckResult>>,
     /// TLC-style list of nested expression positions for evaluation errors
@@ -76,6 +79,12 @@ pub trait Events {
     /// A remark about the run itself (the parallel search going back to one worker).
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     fn note(&mut self, _text: &str) {}
+    /// `-continue`: a violation that the search goes on after.
+    fn violation(&mut self, _model: &Model, _r: CheckResult) {}
+    /// False when the next one would be thrown away: the search need not make its behaviour.
+    fn wants_violation(&self) -> bool {
+        false
+    }
 }
 
 /// When temporal properties are checked (TLC's `-lncheck`; see "Periodic liveness checking" in liveness.rs).
@@ -108,6 +117,8 @@ pub struct CheckOptions {
     pub store: Option<Box<dyn crate::store::StateStore>>,
     /// count the states each action generates and finds (`-coverage`; `Checker::coverage`)
     pub coverage: bool,
+    /// go on after a violation of an invariant or an action property (`-continue`; continuation.rs)
+    pub continuation: bool,
 }
 
 /// What `-coverage` counts during a search (`Checker::cover`). The states an action found are not
@@ -122,7 +133,7 @@ pub(crate) struct Tally {
     init: Vec<[u64; 2]>,
     /// how often the initial states were enumerated again: for a behaviour (`Checker::cover_replay`),
     /// or as far as the one that could not be evaluated (`Checker::init_failed`)
-    init_again: Cell<u64>,
+    pub(crate) init_again: Cell<u64>,
     /// The actions of the successors of the state the sequential search expanded last, and the
     /// number of states generated before them. They are counted when the next state is expanded or
     /// at the end, as many as the search got to, so that the loop over the successors pays nothing.
@@ -533,7 +544,7 @@ pub(crate) fn var_term(i: usize, word: u64) -> u64 {
 pub(crate) fn fp_finish(sum: u64) -> u64 {
     mix64(sum ^ 0x243F_6A88_85A3_08D3)
 }
-fn fp_sum(vals: &[Value]) -> R<u64> {
+pub(crate) fn fp_sum(vals: &[Value]) -> R<u64> {
     let mut sum = 0u64;
     for (i, v) in vals.iter().enumerate() {
         sum = sum.wrapping_add(var_term(i, value_word(v)?));
@@ -942,7 +953,7 @@ pub struct Checker<'a> {
     pub ev: &'static Evaluator,
     pub opts: CheckOptions,
     pub states: States,
-    origins: Origins,
+    pub(crate) origins: Origins,
     /// The id of the first state of each level (level 1: the initial states). States are numbered level
     /// by level, so this gives every state's level (`level_of`) without a number per state.
     pub(crate) level_first: Vec<u32>,
@@ -955,6 +966,7 @@ pub struct Checker<'a> {
     pub init_distinct: u64,
     /// `-coverage`: the counts per action and initial predicate; None without it
     pub(crate) cover: Option<Box<Tally>>,
+    pub(crate) cont: crate::continuation::Continuation,
     pub head: usize,
     pub depth: u32,
     nvars: usize,
@@ -1146,6 +1158,7 @@ impl<'a> Checker<'a> {
             init_generated: 0,
             init_distinct: 0,
             cover,
+            cont: Default::default(),
             head: 0,
             depth: 0,
             nvars: model.vars.len(),
@@ -1549,6 +1562,7 @@ impl<'a> Checker<'a> {
             loop_action: None,
             live_branches: 0,
             finite: false,
+            continued: false,
             also: None,
             call_stack: None,
             stack_first: false,
@@ -1572,6 +1586,19 @@ impl<'a> Checker<'a> {
         r.message = Some(message);
         r.trace = trace;
         r
+    }
+    /// The result for the step from state `sid` to `t` by action `ai`, which violates `p`. With
+    /// `-continue` it has no counts and its trace is that step alone, for `go_on` to complete.
+    pub(crate) fn violation(&self, status: &'static str, p: &Pred, sid: usize, t: &StateRef, ai: usize, id: i64) -> CheckResult {
+        let name = Some(p.name.clone());
+        if self.opts.continuation {
+            return CheckResult { status, name, trace: Some(vec![TraceStep { state: t.clone(), action: Some(ai), id }]), continued: true, ..Default::default() };
+        }
+        CheckResult { name, trace: Some(self.trace_plus(sid, t, ai, id)), ..self.result(status) }
+    }
+    /// The result when the steps to a violation could not be taken again.
+    pub(crate) fn not_rebuilt(&self, e: &Fail) -> CheckResult {
+        self.error(format!("The counterexample could not be rebuilt.\n{}", self.describe_err(e, false)), None)
     }
     /// The result for an evaluation that failed while state `sid` was expanded: in an action, a
     /// constraint or the VIEW (ModelChecker.doNextFailed). `named`: the message, its code and its exit
@@ -1638,7 +1665,7 @@ impl<'a> Checker<'a> {
                 None => Ok(self.state_at(i)),
             }
         };
-        let rebuilt = |e: Box<Fail>| self.error(format!("The counterexample could not be rebuilt.\n{}", self.describe_err(&e, false)), None);
+        let rebuilt = |e: Box<Fail>| self.not_rebuilt(&e);
         if init {
             // (TLC goes through the initial states once more, and has them all in the end)
             let first = match state(s) {
@@ -1853,7 +1880,8 @@ impl<'a> Checker<'a> {
         matches!(e, Fail::Tla(t) if t.in_fcn).then(|| self.describe_err(e, false))
     }
 
-    /// `second_pass`: the successor `t` of `s`. False at a violation, where the pass ends.
+    /// `second_pass`: the successor `t` of `s`. False at a violation, where the pass ends (not with
+    /// `-continue`).
     fn second_look(&mut self, r: &mut CheckResult, s: &StateRef, t: &StateRef, lvl: u32, new: &mut std::collections::HashSet<u64>) -> R<bool> {
         let m = self.model;
         self.set_level(lvl + 1);
@@ -1886,13 +1914,16 @@ impl<'a> Checker<'a> {
         if unseen {
             match self.broken_invariant(t, None) {
                 Some((_, Err(e))) => return Err(e),
-                Some(_) => return Ok(false),
-                None => {}
+                Some(_) if !self.opts.continuation => return Ok(false),
+                _ => {}
             }
         }
         self.set_level(lvl);
         for p in &m.implied_actions {
             if !self.eval_pred(p, s, Some(t))? {
+                if self.opts.continuation {
+                    break;
+                }
                 return Ok(false);
             }
         }
@@ -1955,7 +1986,7 @@ impl<'a> Checker<'a> {
 
     /// For each action of the model, the action of TLC's that it is, or is a part of (`Cover::held`),
     /// numbered in the order of the model's.
-    fn tlc_actions(&self) -> Vec<usize> {
+    pub(crate) fn tlc_actions(&self) -> Vec<usize> {
         let mut of_key: std::collections::HashMap<usize, usize> = Default::default();
         let mut n = 0;
         let mut of = vec![];
@@ -1970,9 +2001,9 @@ impl<'a> Checker<'a> {
         of
     }
 
-    /// `successors` for a state the search has expanded, only to count them (`-coverage`): what the
-    /// actions print is not printed again.
-    fn successors_again(&self, s: &StateRef, out: &mut Vec<StateRef>, out_act: &mut Vec<u32>) -> R<()> {
+    /// `successors` for a state the search has expanded (`-coverage`, `-continue`): what the actions
+    /// print is not printed again.
+    pub(crate) fn successors_again(&self, s: &StateRef, out: &mut Vec<StateRef>, out_act: &mut Vec<u32>) -> R<()> {
         let host = self.ev.host.borrow().clone();
         let host = self.ev.host.replace(Rc::new(crate::host::Quiet(host)));
         let r = self.successors(s, out, out_act);
@@ -2104,7 +2135,9 @@ impl<'a> Checker<'a> {
         if lvl as usize > self.level_first.len() {
             self.level_first.push(self.states.len() as u32 - 1);
         }
-        self.origins.push(Origin { from, fp: self.lean.then_some(fp) });
+        // (`-continue` with workers: `steps_again` knows the new states by it, released or not)
+        let keep_fp = self.lean || self.opts.continuation && self.opts.par.is_some();
+        self.origins.push(Origin { from, fp: keep_fp.then_some(fp) });
     }
     /// The id the fingerprint set is given for the state about to be appended: none when nothing
     /// will ask the set for it.
@@ -2342,7 +2375,7 @@ impl<'a> Checker<'a> {
     }
 
     // Enumerate initial states.
-    fn compute_init(&mut self, #[allow(unused_variables)] events: &mut dyn Events) -> Option<CheckResult> {
+    fn compute_init(&mut self, events: &mut dyn Events) -> Option<CheckResult> {
         let m = self.model;
         if m.inits.is_empty() {
             return None;
@@ -2403,7 +2436,7 @@ impl<'a> Checker<'a> {
                     return Ok(());
                 }
                 self.set_level(1);
-                stop = self.init_state(s);
+                stop = self.init_state(s, events);
                 self.set_level(0);
                 if stop.is_some() {
                     return Err(Box::new(Fail::Found));
@@ -2421,7 +2454,7 @@ impl<'a> Checker<'a> {
         if let Err(e) = r {
             // (the states collected before the failure are checked first, as one worker has done by now)
             for s in found {
-                if let Some(r) = self.init_state(s) {
+                if let Some(r) = self.init_state(s, events) {
                     return Some(r);
                 }
             }
@@ -2442,7 +2475,7 @@ impl<'a> Checker<'a> {
             found.into_iter().skip(done)
         };
         for s in found {
-            if let Some(r) = self.init_state(s) {
+            if let Some(r) = self.init_state(s, events) {
                 return Some(r);
             }
         }
@@ -2478,7 +2511,7 @@ impl<'a> Checker<'a> {
     }
 
     /// Counts, stores and checks one initial state; a result when the run ends with it.
-    fn init_state(&mut self, s: StateRef) -> Option<CheckResult> {
+    fn init_state(&mut self, s: StateRef, events: &mut dyn Events) -> Option<CheckResult> {
         let m = self.model;
         // (with a state store no value is interned: the table of interned values only grows)
         let s = if self.ext.is_some() { s } else { canon_state(&s, self.nvars) };
@@ -2533,7 +2566,8 @@ impl<'a> Checker<'a> {
                 // (the parts of the initial predicate that held in it, while it is being enumerated)
                 self.invariants_known(None, &ids, &self.ev.init_held.borrow());
             }
-            if let Some((ii, res)) = self.broken_invariant(&s, if ids.is_empty() { None } else { Some(&ids) }) {
+            let mut broken = self.broken_invariant(&s, if ids.is_empty() { None } else { Some(&ids) });
+            while let Some((ii, res)) = broken {
                 let inv = &m.invariants[ii];
                 match res {
                     // (TLC does not say which invariant: the error, and the state)
@@ -2543,9 +2577,16 @@ impl<'a> Checker<'a> {
                         r.name = Some(inv.name.clone());
                         r.trace = one(id);
                         r.print_summary = false;
-                        return Some(r);
+                        if !self.opts.continuation {
+                            return Some(r);
+                        }
+                        r.continued = true;
+                        events.violation(m, r);
                     }
                 }
+                // TLC goes on to the other invariants of an initial state. (By the tree-walker: a plan
+                // counts on the invariants before its own.)
+                broken = (ii + 1..m.invariants.len()).map(|i| (i, self.eval_pred(&m.invariants[i], &s, None))).find(|(_, res)| !matches!(res, Ok(true)));
             }
             for p in &m.implied_inits {
                 match self.eval_pred(p, &s, None) {
@@ -2732,7 +2773,7 @@ impl<'a> Checker<'a> {
     }
 
     /// The action properties on the step from `s` (state `sid`) to `t` by action `ai`: None when they
-    /// hold, else the result that ends the search. `new`: `t` is a new state, not yet in the queue count.
+    /// hold, else the result (for `go_on`). `new`: `t` is a new state, not yet in the queue count.
     #[inline]
     fn step_holds(&self, s: &StateRef, t: &StateRef, sid: usize, ai: usize, id: i64, new: bool) -> Option<CheckResult> {
         // (the states kept as rows: their values have ids, and the memos of `step_holds_ids` apply)
@@ -2801,9 +2842,7 @@ impl<'a> Checker<'a> {
                 Some(r)
             }
             Ok(false) => {
-                let mut r = self.result("action-property");
-                r.name = Some(p.name.clone());
-                r.trace = Some(self.trace_plus(sid, t, ai, id));
+                let mut r = self.violation("action-property", p, sid, t, ai, id);
                 if new {
                     r.queue = r.queue.saturating_sub(1);
                 }
@@ -2889,6 +2928,8 @@ impl<'a> Checker<'a> {
     /// (`Evaluator::init_held`). Such a conjunct of an invariant that gives the same every time (one
     /// with a memo) is known to hold.
     pub(crate) fn invariants_known(&self, cur: Option<&[crate::hashcons::Id]>, row: &[crate::hashcons::Id], held: &[usize]) -> bool {
+        // (with `-continue` the state a step comes from may violate an invariant: it tells nothing)
+        let cur = cur.filter(|_| !self.opts.continuation);
         let invs = &self.model.invariants;
         let mut memo = self.inv_memo.borrow_mut();
         if memo.len() != invs.len() {
@@ -3334,7 +3375,7 @@ impl<'a> Checker<'a> {
         crate::par::finish(self);
         if self.lean {
             if let Some(Err(e)) = r.trace.as_mut().map(|t| self.rebuild_trace(t)) {
-                r = self.error(format!("The counterexample could not be rebuilt.\n{}", self.describe_err(&e, false)), None);
+                r = self.not_rebuilt(&e);
             }
         }
         if let (true, Some((lvl, stuck)), Some(tr)) = (self.cover.is_some(), failed_at, &r.trace) {
@@ -3390,6 +3431,12 @@ impl<'a> Checker<'a> {
         }
         if let Some(r) = self.compute_init(events) {
             return r;
+        }
+        if self.opts.continuation && self.lean {
+            // (the behaviour of every violation starts in one of them)
+            let mut inits = IdStore { nv: self.nvars, ..Default::default() };
+            (0..self.states.len()).for_each(|i| self.state_at(i).with(|v| inits.push_values(v)));
+            self.cont.inits = inits;
         }
         events.init_done(self.init_generated, self.init_distinct);
         let mut succs: Vec<StateRef> = vec![];
@@ -3448,9 +3495,11 @@ impl<'a> Checker<'a> {
                 // a level starts here (or goes on after that check): it is searched by the workers when that pays
                 self.level_end = self.states.len();
                 if crate::par::level(self, events) {
-                    if let Some(r) = self.live_hit.take() {
+                    if let Some(r) = self.live_hit.take().or_else(|| self.report_marked(events)) {
                         return r;
                     }
+                    // (the others are behind a state the workers stopped at, and are expanded here)
+                    self.cont.marked.clear();
                     continue;
                 }
             }
@@ -3605,7 +3654,7 @@ impl<'a> Checker<'a> {
                         ev.stats.generated.set(self.generated as i64);
                         self.set_level(lvl);
                         let res = self.step_holds_ids(&s, &|| self.fill_state(&s, &s_full, sid), None, &mut stepbuf, (&cur_ids, row, &r), |p, t| self.step_holds_one(p, &s, t, sid, ai, -1, false));
-                        if let Some(res) = res {
+                        if let Some(res) = res.and_then(|res| self.go_on(res, sid, events)) {
                             return res;
                         }
                         continue;
@@ -3645,7 +3694,7 @@ impl<'a> Checker<'a> {
                                 self.set_level(lvl);
                                 let id = self.states.len() as i64 - 1;
                                 let res = self.step_holds_ids(&s, &|| self.fill_state(&s, &s_full, sid), None, &mut stepbuf, (&cur_ids, row, &r), |p, t| self.step_holds_one(p, &s, t, sid, ai, id, true));
-                                if let Some(res) = res {
+                                if let Some(res) = res.and_then(|res| self.go_on(res, sid, events)) {
                                     return res;
                                 }
                             }
@@ -3669,7 +3718,7 @@ impl<'a> Checker<'a> {
                                 stepbuf.refill_from(row);
                                 ev.stats.generated.set(self.generated as i64);
                                 self.set_level(lvl);
-                                if let Some(r) = self.step_holds(&s, &stepbuf, sid, ai, -1, false) {
+                                if let Some(r) = self.step_holds(&s, &stepbuf, sid, ai, -1, false).and_then(|r| self.go_on(r, sid, events)) {
                                     return r;
                                 }
                             }
@@ -3810,13 +3859,13 @@ impl<'a> Checker<'a> {
                                 return r;
                             }
                             Ok(_) => {
-                                let mut r = self.result("invariant");
-                                r.name = Some(inv.name.clone());
-                                r.trace = Some(self.trace_plus(sid, &t, ai, id));
+                                let mut r = self.violation("invariant", inv, sid, &t, ai, id);
                                 if in_model {
                                     r.queue = r.queue.saturating_sub(1);
                                 }
-                                return r;
+                                if let Some(r) = self.go_on(r, sid, events) {
+                                    return r;
+                                }
                             }
                         }
                     }
@@ -3829,7 +3878,7 @@ impl<'a> Checker<'a> {
                 } else {
                     self.step_holds(&s, &t, sid, ai, id, in_model && unseen)
                 };
-                if let Some(r) = res {
+                if let Some(r) = res.and_then(|r| self.go_on(r, sid, events)) {
                     return r;
                 }
             }
