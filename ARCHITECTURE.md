@@ -1086,8 +1086,13 @@ come out of what it does after the error, and `Checker` does the same (TLC: `Wor
   replay also runs in TLC's first-pass order, where the successors yielded before the error were
   counted as generated. It is skipped when an action has an effect (`may_have_effect`), and with a
   constraint, VIEW or symmetry the successor's own value counts as sourced. Every other use of a kept
-  function (`DOMAIN`, `Len`, ...) counts as sourced here, which leaves 75 where TLC may say otherwise;
-  a kept function TLC never forces at all is still built here, so TLC's 0 is not reproduced.
+  function (`Len`, ...) counts as sourced here, which leaves 75 where TLC may say otherwise. The search
+  itself builds every constructor in the function of an application, and where one fails evaluates that
+  application again in the keep-lazy mode (`fn_app_unbuilt`), which succeeds if the application does not
+  reach the one that fails (`<<1, [x \in S |-> e]>>[1]`); its value may be a function that is not built,
+  not one that holds such a function (that stays an error). For `DOMAIN f` the function is built, as in
+  TLC, unless it is in such an operand or the name `f` has been applied before (`LazyFcn::used`): TLC
+  keeps what a name stands for as it was first asked for.
 - **Initial states.** TLC goes through them a second time as well, and there the error always comes
   again: 75, and the state is printed after "While working on the initial state:" (`init_failed`).
 - **`<<A>>_v` of a property** (written so, also behind LETs; not behind an operator's name, which
@@ -1105,13 +1110,14 @@ come out of what it does after the error, and `Checker` does the same (TLC: `Wor
   had expanded (`PreparedLiveness::error_before`, up to `Checker::live_ended` for a check during the
   search). The lines "Progress" and "Checking temporal properties" of a check are printed after that
   (the `announce` of `check_upto`), since TLC never gets to that check. Without the states
-  (`LiveBits`) the search has evaluated them itself and notes a failure (`LiveBits::failed`); with
-  the states, the conditions of fairness (`ENABLED <<A>>_v` and `<<A>>_v` of a WF or SF: `fairness`)
-  are left out and evaluated where the check asks, as before (on every state and step they doubled
-  the time of bcastFolklore of the TLA+ examples). Those on actions of the model (`from_steps`), which
-  the search without the states has without evaluating them (`Derived`), are evaluated first where
-  comparing `v` with `v'` can fail (unless all the values of each variable have one `Shape`, every
-  step is tried), as the search without the states notes that failure. After an error
+  (`LiveBits`) the search has evaluated them itself and notes a failure (`LiveBits::failed`). With
+  the states, the conditions of fairness (`ENABLED <<A>>_v` and `<<A>>_v`) on actions of the model
+  (`from_steps`), which the search without the states has without evaluating them (`Derived`), are
+  left out and evaluated where the check asks (on every state and step they doubled the time of
+  bcastFolklore of the TLA+ examples), except where comparing `v` with `v'` can fail (unless all the
+  values of each variable have one `Shape`, every step is tried). An action that is one of the model
+  with some disjuncts left out counts as one here (`part_of`); a condition on any other action may
+  fail where the search did not, and is evaluated on every state and step. After an error
   `Liveness::first_failure` finds the state TLC would have stopped at, in TLC's order, and
   `Checker::live_failed` gives the counts the search had then (255, or 14 for `Assert`; no second
   pass). TLC then evaluates the state again to print the nested expressions ("The error occurred when
@@ -1128,13 +1134,12 @@ come out of what it does after the error, and `Checker` does the same (TLC: `Wor
   particles TLC's has not (TLC splits a disjunction only when neither side is in the particle yet);
   `Part::tlc` marks those it has. TLC asks this of every state it finds, also for particles the
   product graph never reaches, so every particle TLC has is asked of every initial state and every
-  successor (only predicates without effects, on the tableaux the check then uses). Not modelled:
-  TLC folds no constant through `[]` and `<>` and orders its branches as its normal form does, so
-  where those differ the branch an error is met in, and whether the nested expressions are printed,
-  can differ too. A condition of fairness is not evaluated on every step: with the states an error in
-  it is met only where the check asks for it, and without them one on an action of the model is not
-  met on a step of another action (`WF_vars(A)` with `x' = x + 1` of A compared on a step of B that
-  sets x to a string: TLC stops there with 255, everystate does not). With `-lncheck off` nothing is evaluated, where TLC still stops
+  successor (only predicates without effects, on the tableaux the check then uses). A
+  counterexample in one branch ends TLC's run before it evaluates the later branches in the state it
+  has just expanded (`Checker::live_branch`). The predicates of the initial particles are evaluated in
+  the initial states before the search, and before the invariants (`liveness::initial`): after an error
+  there TLC computes the initial states once more, passing over the predicates in those it has recorded,
+  and exits with 75 if it meets an error again and with 255 if not. With `-lncheck off` nothing is evaluated, where TLC still stops
   at such an error.
 - **Simulation** has no second pass. An exception while a behaviour is generated (the next-state
   relation, a constraint) is reported inside "TLC threw an unexpected exception": as a
@@ -1336,7 +1341,12 @@ graph of the checks (`LiveGraph`) when the next state is expanded, and `steps` k
 were, and those rows (`Checker::steps_to_live`).
 `liveness.rs` turns the negation of "fairness implies the
 properties" into a disjunction of branches, each a tableau formula plus possible-error models of `[]<>`
-and `<>[]` conditions, as TLC does. A check (`check_group`) builds the product of the state graph and the
+and `<>[]` conditions, as TLC does. Constants are dropped from conjunctions and disjunctions only, not
+folded through `[]` and `<>` (`mk_list`, `mk_junc`): `P ~> FALSE` keeps its `<>FALSE`, and a branch whose
+formula is TRUE has a tableau where one without a formula has none (`has_tableau`). The condition of an
+`IF` with a value in no state picks the branch to translate, whatever its level. A label, and the bullet of
+a disjunction with one item, are not looked through when a property is split into its parts
+(`Builder::whole_prop`). A check (`check_group`) builds the product of the state graph and the
 tableau, finds its strongly connected components (edges that break a `<>[]` condition are left out) and
 looks for one that fulfils every promise and every `[]<>` condition.
 
